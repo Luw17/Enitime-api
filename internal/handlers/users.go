@@ -647,27 +647,84 @@ type coordinates struct {
 	Longitude *float64
 }
 
+var (
+	brasilAPICEPBaseURL  = "https://brasilapi.com.br/api/cep/v2/"
+	awesomeAPICEPBaseURL = "https://cep.awesomeapi.com.br/json/"
+	viaCEPBaseURL        = "https://viacep.com.br/ws/"
+)
+
 func (api *API) lookupCEP(ctx context.Context, rawCEP string) (coordinates, error) {
 	digits := regexp.MustCompile(`\D`).ReplaceAllString(rawCEP, "")
 	if !cepPattern.MatchString(digits) {
 		return coordinates{}, fmt.Errorf("invalid postal code")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://brasilapi.com.br/api/cep/v2/"+digits, nil)
-	if err != nil {
-		return coordinates{}, err
+
+	client := &http.Client{Timeout: 6 * time.Second}
+	cepFound := false
+
+	if coords, found, err := lookupCEPBrasilAPI(ctx, client, brasilAPICEPBaseURL+digits); err == nil {
+		if coords.Latitude != nil && coords.Longitude != nil {
+			return coords, nil
+		}
+		if found {
+			cepFound = true
+		}
+	} else {
+		log.Printf("lookup CEP %s via BrasilAPI failed: %v", digits, err)
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
+
+	if coords, found, err := lookupCEPAwesomeAPI(ctx, client, awesomeAPICEPBaseURL+digits); err == nil {
+		if coords.Latitude != nil && coords.Longitude != nil {
+			return coords, nil
+		}
+		if found {
+			cepFound = true
+		}
+	} else {
+		log.Printf("lookup CEP %s via AwesomeAPI failed: %v", digits, err)
+	}
+
+	if found, err := lookupCEPViaCEP(ctx, client, viaCEPBaseURL+digits+"/json/"); err == nil && found {
+		return coordinates{}, nil
+	} else if err != nil {
+		log.Printf("lookup CEP %s via ViaCEP failed: %v", digits, err)
+	}
+
+	if cepFound {
+		return coordinates{}, nil
+	}
+	return coordinates{}, fmt.Errorf("postal code not found")
+}
+
+func parseCoordinates(rawLat, rawLng json.RawMessage) (coordinates, bool) {
+	latitude, err := rawFloat(rawLat)
+	if err != nil || math.IsNaN(latitude) || math.IsInf(latitude, 0) || latitude < -90 || latitude > 90 {
+		return coordinates{}, false
+	}
+	longitude, err := rawFloat(rawLng)
+	if err != nil || math.IsNaN(longitude) || math.IsInf(longitude, 0) || longitude < -180 || longitude > 180 {
+		return coordinates{}, false
+	}
+	return coordinates{Latitude: &latitude, Longitude: &longitude}, true
+}
+
+func lookupCEPBrasilAPI(ctx context.Context, client *http.Client, endpoint string) (coordinates, bool, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return coordinates{}, false, err
+	}
 	response, err := client.Do(request)
 	if err != nil {
-		return coordinates{}, err
+		return coordinates{}, false, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		return coordinates{}, fmt.Errorf("postal code lookup failed with status %d", response.StatusCode)
+		return coordinates{}, false, fmt.Errorf("status %d", response.StatusCode)
 	}
 
 	var result struct {
+		CEP      string `json:"cep"`
 		Location struct {
 			Coordinates struct {
 				Latitude  json.RawMessage `json:"latitude"`
@@ -676,20 +733,77 @@ func (api *API) lookupCEP(ctx context.Context, rawCEP string) (coordinates, erro
 		} `json:"location"`
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result); err != nil {
-		return coordinates{}, err
+		return coordinates{}, false, err
 	}
-	latitude, err := rawFloat(result.Location.Coordinates.Latitude)
-	if err != nil || math.IsNaN(latitude) || math.IsInf(latitude, 0) || latitude < -90 || latitude > 90 {
-		return coordinates{}, fmt.Errorf("postal code latitude is invalid")
+	coords, hasCoords := parseCoordinates(result.Location.Coordinates.Latitude, result.Location.Coordinates.Longitude)
+	return coords, strings.TrimSpace(result.CEP) != "", func() error {
+		if hasCoords || strings.TrimSpace(result.CEP) != "" {
+			return nil
+		}
+		return fmt.Errorf("empty postal code response")
+	}()
+}
+
+func lookupCEPAwesomeAPI(ctx context.Context, client *http.Client, endpoint string) (coordinates, bool, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return coordinates{}, false, err
 	}
-	longitude, err := rawFloat(result.Location.Coordinates.Longitude)
-	if err != nil || math.IsNaN(longitude) || math.IsInf(longitude, 0) || longitude < -180 || longitude > 180 {
-		return coordinates{}, fmt.Errorf("postal code location is unavailable")
+	response, err := client.Do(request)
+	if err != nil {
+		return coordinates{}, false, err
 	}
-	return coordinates{
-		Latitude:  &latitude,
-		Longitude: &longitude,
-	}, nil
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return coordinates{}, false, fmt.Errorf("status %d", response.StatusCode)
+	}
+
+	var result struct {
+		CEP string          `json:"cep"`
+		Lat json.RawMessage `json:"lat"`
+		Lng json.RawMessage `json:"lng"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result); err != nil {
+		return coordinates{}, false, err
+	}
+	coords, hasCoords := parseCoordinates(result.Lat, result.Lng)
+	found := strings.TrimSpace(result.CEP) != ""
+	if !hasCoords && !found {
+		return coordinates{}, false, fmt.Errorf("empty postal code response")
+	}
+	return coords, found, nil
+}
+
+func lookupCEPViaCEP(ctx context.Context, client *http.Client, endpoint string) (bool, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return false, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return false, fmt.Errorf("status %d", response.StatusCode)
+	}
+
+	var result struct {
+		CEP  string          `json:"cep"`
+		Erro json.RawMessage `json:"erro"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result); err != nil {
+		return false, err
+	}
+	if len(result.Erro) > 0 {
+		trimmed := strings.Trim(strings.TrimSpace(string(result.Erro)), `"`)
+		if strings.EqualFold(trimmed, "true") {
+			return false, nil
+		}
+	}
+	return strings.TrimSpace(result.CEP) != "", nil
 }
 
 func verifyTelegramInitData(values url.Values, botToken string) bool {
