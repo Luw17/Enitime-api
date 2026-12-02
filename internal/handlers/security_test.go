@@ -56,6 +56,7 @@ func TestProtectedRoutesRequireJWT(t *testing.T) {
 		{http.MethodPatch, "/enitime/users"},
 		{http.MethodGet, "/enitime/users"},
 		{http.MethodGet, "/enitime/pedidos-fornecedor"},
+		{http.MethodPatch, "/enitime/pedidos-fornecedor"},
 	}
 
 	for _, route := range routes {

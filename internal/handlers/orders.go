@@ -448,6 +448,115 @@ func (api *API) getSupplierOrders(w http.ResponseWriter, r *http.Request) {
     })
 }
 
+func (api *API) updateSupplierOrder(w http.ResponseWriter, r *http.Request) {
+    if r.URL.Path != "/enitime/pedidos-fornecedor" && r.URL.Path != "/enitime/pedidos-fornecedor/" {
+        http.NotFound(w, r)
+        return
+    }
+    principal, ok := middlewares.PrincipalFromRequest(r)
+    if !ok {
+        writeError(w, http.StatusUnauthorized, "Token de autorização inválido.")
+        return
+    }
+    if !principal.IsAdmin && !principal.PodeVender {
+        writeError(w, http.StatusForbidden, "Acesso permitido somente a fornecedores.")
+        return
+    }
+    payload, err := decodeObject(r)
+    if err != nil {
+        writeError(w, http.StatusBadRequest, err.Error())
+        return
+    }
+    rawID, exists := payload["id"]
+    if !exists {
+        rawID = json.RawMessage(strconv.Quote(r.URL.Query().Get("id")))
+    }
+    orderID, err := rawInt(rawID)
+    if err != nil || orderID < 1 {
+        writeError(w, http.StatusBadRequest, "ID do pedido inválido ou não fornecido.")
+        return
+    }
+    rawStatus, err := requiredString(payload, "status", 40)
+    if err != nil {
+        writeError(w, http.StatusBadRequest, "O campo status é obrigatório.")
+        return
+    }
+    status := strings.ToLower(strings.TrimSpace(rawStatus))
+    if !isValidOrderStatus(status) {
+        writeError(w, http.StatusBadRequest, "Status inválido. Valores permitidos: pendente, enviado, concluido, cancelado.")
+        return
+    }
+
+    rows, err := queryRows(r, api.db, `
+        WITH pedido_anterior AS (
+            SELECT id, status AS status_anterior
+            FROM pedidos_pecas
+            WHERE id = $2
+              AND ($3::boolean OR fornecedor_id = $4 OR ($5::text != '' AND fornecedor_id = $5))
+        ),
+        atualizado AS (
+            UPDATE pedidos_pecas p
+            SET status = $1
+            FROM pedido_anterior pa
+            WHERE p.id = pa.id
+            RETURNING
+                p.id, p.comprador_chat_id, p.fornecedor_id, p.estoque_id,
+                p.descricao_peca, p.quantidade, p.observacao, p.distancia_km,
+                p.status, p.criado_em, pa.status_anterior
+        )
+        SELECT
+            a.*,
+            comprador.nome AS comprador_nome,
+            comprador.telefone AS comprador_telefone,
+            comprador.whatsapp_id AS comprador_whatsapp_id,
+            comprador.email AS comprador_email,
+            CASE
+                WHEN comprador.id IS NOT NULL THEN comprador.telegram_chat_id
+                ELSE a.comprador_chat_id
+            END AS comprador_telegram_chat_id,
+            COALESCE(fornecedor.nome_loja, fornecedor.nome) AS fornecedor_nome
+        FROM atualizado a
+        LEFT JOIN usuarios comprador ON (
+            comprador.id::text = a.comprador_chat_id
+            OR (comprador.telegram_chat_id IS NOT NULL AND comprador.telegram_chat_id != '' AND comprador.telegram_chat_id = a.comprador_chat_id)
+        )
+        LEFT JOIN usuarios fornecedor ON (
+            fornecedor.id::text = a.fornecedor_id
+            OR (fornecedor.telegram_chat_id IS NOT NULL AND fornecedor.telegram_chat_id != '' AND fornecedor.telegram_chat_id = a.fornecedor_id)
+        )
+    `, status, orderID, principal.IsAdmin, principal.ID, deref(principal.TelegramChatID))
+    if err != nil {
+        log.Printf("update supplier order: %v", err)
+        writeError(w, http.StatusInternalServerError, "Erro ao atualizar pedido.")
+        return
+    }
+    if len(rows) == 0 {
+        writeError(w, http.StatusNotFound, "Pedido não encontrado.")
+        return
+    }
+
+    buyerChatID := takeBuyerChatID(rows)
+    order := rows[0]
+    previousStatus := asString(order["status_anterior"])
+    delete(order, "status_anterior")
+    supplierName := asString(order["fornecedor_nome"])
+    delete(order, "fornecedor_nome")
+
+    notified := false
+    if !strings.EqualFold(previousStatus, status) && buyerChatID != "" && api.config.TelegramBotToken != "" {
+        message := buildOrderStatusUpdateMessage(order, previousStatus, status, supplierName)
+        go api.notifyBuyerOrderStatusUpdate(r.Context(), buyerChatID, message)
+        notified = true
+    }
+
+    writeJSON(w, http.StatusOK, map[string]any{
+        "sucesso":             true,
+        "mensagem":            "Status do pedido atualizado com sucesso.",
+        "notificacao_enviada": notified,
+        "pedido":              order,
+    })
+}
+
 func requestChatID(payload map[string]json.RawMessage) (string, error) {
     for _, key := range []string{"telegram_chat_id"} {
         if value, ok := payload[key]; ok {

@@ -43,6 +43,8 @@ func New(db databaseExecutor, cfg config.Config) http.Handler {
 	mux.HandleFunc("POST /enitime/busca", api.searchProducts)
 	mux.HandleFunc("POST /enitime/checkout-carrinho", api.checkout)
 	mux.Handle("GET /enitime/pedidos-fornecedor", api.protected(api.getSupplierOrders))
+	mux.Handle("PATCH /enitime/pedidos-fornecedor", api.protected(api.updateSupplierOrder))
+	mux.Handle("PATCH /enitime/pedidos-fornecedor/", api.protected(api.updateSupplierOrder))
 
 	return JSONResponses(mux)
 }
